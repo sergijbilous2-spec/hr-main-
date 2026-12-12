@@ -219,7 +219,6 @@ SELECT_AND_UPLOAD_JS = """<script>
     sync(name);
   });
 
-  // Клік по картці картинки перемикає галочку і зелений контур
   document.querySelectorAll('.pick-card.post-pick-card').forEach(function (card) {
     card.addEventListener('click', function (e) {
       if (e.target.closest('button') || e.target.tagName === 'INPUT') return;
@@ -231,7 +230,6 @@ SELECT_AND_UPLOAD_JS = """<script>
     });
   });
 
-  // Вибір папки у блоці "Додати картинку" та вивантаження її вмісту в розділ "1. Обери картинки"
   var folderInput = document.getElementById('addFolderInput');
   var folderInfo = document.getElementById('addFolderInfo');
   var uploadFolderBtn = document.getElementById('uploadFolderBtn');
@@ -622,11 +620,18 @@ async def main_page(request: Request, msg: str = ""):
     last_status = res.get("message", "") if isinstance(res, dict) else ""
     status_box = f'<div class="box" style="font-size:14px;"><strong>Останнє сповіщення:</strong> {last_status}</div>' if last_status else ""
 
+    clear_posts_btn = (
+        '<button class="btn btn-red" type="submit" form="clearPostsForm" '
+        'onclick="return confirm(\'Видалити ВСІ картинки з бази? Це дію не можна скасувати.\')">🗑 Видалити всі</button>'
+        if posts else ""
+    )
+
     return page_html(f"""
     {notice_html}
     {status_box}
 
     <form id="delPostForm" method="post" action="/post/delete" style="display:none;"></form>
+    <form id="clearPostsForm" method="post" action="/post/clear" style="display:none;"></form>
     <form id="delJobForm" method="post" action="/schedule/delete" style="display:none;"></form>
     <form id="delChatForm" method="post" action="/chat/delete" style="display:none;"></form>
     {label_forms_hidden}
@@ -670,10 +675,13 @@ async def main_page(request: Request, msg: str = ""):
             <div class="box">
                 <div class="row" style="justify-content:space-between;margin-bottom:10px;">
                     <h3 style="margin:0;">🖼 1. Обери картинки</h3>
-                    <label style="font-size:13px;color:#cbd5e1;display:inline-flex;align-items:center;gap:6px;">
-                        <input type="checkbox" class="big-check" id="all_posts">
-                        <span>Вибрати всі <span id="cnt_posts" style="color:#94a3b8;"></span></span>
-                    </label>
+                    <div class="row" style="gap:8px;">
+                        {clear_posts_btn}
+                        <label style="font-size:13px;color:#cbd5e1;display:inline-flex;align-items:center;gap:6px;">
+                            <input type="checkbox" class="big-check" id="all_posts">
+                            <span>Вибрати всі <span id="cnt_posts" style="color:#94a3b8;"></span></span>
+                        </label>
+                    </div>
                 </div>
                 {"".join(post_cards) if post_cards else "<p style='color:#94a3b8;'>Картинок поки немає.</p>"}
             </div>
@@ -950,6 +958,15 @@ async def post_delete(request: Request, post_id: str = Form(...)):
     items = [x for x in load_catalog(uid) if x["id"] != post_id]
     save_catalog(uid, items)
     return RedirectResponse("/?msg=Видалено", status_code=303)
+
+
+@app.post("/post/clear")
+async def post_clear(request: Request):
+    uid = parse_cookie_user(request)
+    if uid is None:
+        return RedirectResponse("/login", status_code=303)
+    save_catalog(uid, [])
+    return RedirectResponse("/?msg=Усі+картинки+видалено+з+бази", status_code=303)
 
 
 @app.post("/chat/add")
