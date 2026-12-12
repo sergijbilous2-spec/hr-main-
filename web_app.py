@@ -1,4 +1,3 @@
-import asyncio
 import hashlib
 import hmac
 import os
@@ -13,6 +12,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, File
 from telethon import TelegramClient
 from telethon.errors import SessionPasswordNeededError
 from telethon.sessions import StringSession
+from telethon.tl.types import Channel, Chat
 
 import schedule_rules
 import supabase_store
@@ -343,6 +343,107 @@ SELECT_AND_UPLOAD_JS = """<script>
         });
     });
   }
+
+  // Модальне вікно для підтягування публічних чатів з акаунта Telegram
+  var fetchBtn = document.getElementById('fetchPublicChatsBtn');
+  var accSelect = document.getElementById('syncAccountSelect');
+  var modal = document.getElementById('publicChatsModal');
+  var modalClose = document.getElementById('closePublicChatsModal');
+  var modalList = document.getElementById('publicChatsList');
+  var modalStatus = document.getElementById('publicChatsStatus');
+  var addSelectedBtn = document.getElementById('addSelectedPublicChatsBtn');
+
+  function openModal() {
+    if (modal) modal.style.display = 'flex';
+  }
+  function closeModal() {
+    if (modal) modal.style.display = 'none';
+  }
+  if (modalClose) modalClose.addEventListener('click', closeModal);
+  if (modal) {
+    modal.addEventListener('click', function (e) {
+      if (e.target === modal) closeModal();
+    });
+  }
+
+  if (fetchBtn) {
+    fetchBtn.addEventListener('click', function () {
+      var accKey = accSelect ? accSelect.value : 'acc_1';
+      openModal();
+      modalList.innerHTML = '';
+      modalStatus.textContent = 'Завантажую публічні чати з Telegram...';
+
+      fetch('/chat/public_dialogs?account=' + encodeURIComponent(accKey), {
+        credentials: 'same-origin'
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (!data || !data.ok) {
+            modalStatus.textContent = 'Помилка: ' + ((data && data.error) || 'не вдалося отримати список чатів');
+            return;
+          }
+          var chats = data.chats || [];
+          if (!chats.length) {
+            modalStatus.textContent = 'Публічних чатів із @username у цьому акаунті не знайдено.';
+            return;
+          }
+          modalStatus.textContent = 'Знайдено публічних чатів: ' + chats.length + '. Обери потрібні та натисни «Додати обрані»:';
+          chats.forEach(function (ch) {
+            var row = document.createElement('label');
+            row.className = 'modal-chat-item';
+            var disabledAttr = ch.already_added ? 'disabled' : '';
+            var badgeHtml = ch.already_added
+              ? '<span class="warn-pill">Вже в базі</span>'
+              : '<span class="ok-pill">' + (ch.kind || 'Чат') + '</span>';
+            row.innerHTML =
+              '<input type="checkbox" class="big-check pub-chat-cb" value="' + encodeURIComponent(JSON.stringify({username: ch.username, title: ch.title})) + '" ' + disabledAttr + '>' +
+              '<div style="flex:1;min-width:0;">' +
+                '<div><strong>' + (ch.title || ch.username) + '</strong> ' + badgeHtml + '</div>' +
+                '<div style="font-size:12px;color:#52525b;">' + ch.username + '</div>' +
+              '</div>';
+            modalList.appendChild(row);
+          });
+        })
+        .catch(function () {
+          modalStatus.textContent = 'Помилка з’єднання при запиті до сервера.';
+        });
+    });
+  }
+
+  if (addSelectedBtn) {
+    addSelectedBtn.addEventListener('click', function () {
+      var checked = Array.prototype.slice.call(document.querySelectorAll('.pub-chat-cb:checked'));
+      if (!checked.length) {
+        alert('Обери хоча б один чат зі списку');
+        return;
+      }
+      var selected = checked.map(function (cb) {
+        return JSON.parse(decodeURIComponent(cb.value));
+      });
+      addSelectedBtn.disabled = true;
+      modalStatus.textContent = 'Додаю обрані чати у базу...';
+
+      fetch('/chat/batch_add_public', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        credentials: 'same-origin',
+        body: JSON.stringify({chats: selected})
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (data && data.ok) {
+            window.location.href = '/?msg=' + encodeURIComponent('Додано публічних чатів: ' + (data.added_count || selected.length));
+          } else {
+            addSelectedBtn.disabled = false;
+            modalStatus.textContent = 'Помилка при додаванні чатів';
+          }
+        })
+        .catch(function () {
+          addSelectedBtn.disabled = false;
+          modalStatus.textContent = 'Помилка з’єднання при додаванні чатів';
+        });
+    });
+  }
 })();
 </script>"""
 
@@ -629,6 +730,59 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         padding: 2px 6px;
         border-radius: 5px;
     }}
+    .modal-backdrop {{
+        display: none;
+        position: fixed;
+        inset: 0;
+        background: rgba(15, 23, 42, 0.55);
+        z-index: 999;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+    }}
+    .modal-panel {{
+        background: #ffffff;
+        border: 1px solid var(--ht-border);
+        border-top: 4px solid var(--ht-crimson);
+        border-radius: 12px;
+        width: 100%;
+        max-width: 620px;
+        max-height: 82vh;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        box-shadow: 0 18px 40px rgba(0, 0, 0, 0.25);
+    }}
+    .modal-head {{
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 14px 16px;
+        border-bottom: 1px solid var(--ht-border);
+    }}
+    .modal-body {{
+        padding: 14px 16px;
+        overflow-y: auto;
+    }}
+    .modal-foot {{
+        display: flex;
+        justify-content: flex-end;
+        gap: 10px;
+        padding: 12px 16px;
+        border-top: 1px solid var(--ht-border);
+        background: #fafafa;
+    }}
+    .modal-chat-item {{
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 8px 10px;
+        border: 1px solid var(--ht-border);
+        border-radius: 8px;
+        margin-bottom: 8px;
+        background: #fff;
+        cursor: pointer;
+    }}
 </style>
 </head>
 <body>
@@ -670,6 +824,44 @@ async def _tg_verify_code(
                 raise ValueError("Акаунт захищено хмарним паролем (2FA). Введіть пароль у поле 2FA.")
             await client.sign_in(password=password_2fa.strip())
         return client.session.save()
+    finally:
+        await client.disconnect()
+
+
+async def _tg_fetch_public_chats(session_string: str, existing_keys: set[str]) -> list[dict]:
+    api_id, api_hash = get_tg_api_credentials()
+    client = TelegramClient(StringSession(session_string), api_id, api_hash)
+    await client.connect()
+    try:
+        dialogs = await client.get_dialogs(limit=200)
+        found: list[dict] = []
+        seen_usernames: set[str] = set()
+        for d in dialogs:
+            entity = d.entity
+            username = getattr(entity, "username", None)
+            if not username:
+                continue
+            handle = "@" + str(username).lstrip("@")
+            low = handle.lower()
+            if low in seen_usernames:
+                continue
+            seen_usernames.add(low)
+
+            if isinstance(entity, Channel):
+                kind = "Канал" if getattr(entity, "broadcast", False) else "Публічна група"
+            elif isinstance(entity, Chat):
+                kind = "Група"
+            else:
+                kind = "Чат"
+
+            title = getattr(entity, "title", None) or d.name or handle
+            found.append({
+                "username": handle,
+                "title": str(title),
+                "kind": kind,
+                "already_added": low in existing_keys,
+            })
+        return found
     finally:
         await client.disconnect()
 
@@ -1034,15 +1226,34 @@ async def main_page(request: Request, msg: str = ""):
     <div class="box">
         <div class="row" style="justify-content:space-between;margin-bottom:10px;">
             <h3 style="margin:0;">➕ Додати чат</h3>
-            <form method="post" action="/chat/sync" style="margin:0;">
-                <button class="btn btn-gray" type="submit">🔄 Підтягнути назви з Telegram</button>
-            </form>
+            <div class="row" style="gap:8px;margin:0;">
+                <select id="syncAccountSelect" style="width:185px;padding:7px 9px;font-size:13px;">
+                    {account_options}
+                </select>
+                <button class="btn btn-gray" type="button" id="fetchPublicChatsBtn">🔄 Підтягнути чати з Telegram</button>
+            </div>
         </div>
         <form method="post" action="/chat/add" class="row">
             <input type="text" name="new_chat" placeholder="ID (-100...) або @username" required style="max-width:260px;">
             <input type="text" name="new_label" placeholder="Своя назва чату (необов'язково)" style="max-width:240px;">
             <button class="btn" type="submit">Додати чат</button>
         </form>
+    </div>
+
+    <div id="publicChatsModal" class="modal-backdrop">
+        <div class="modal-panel">
+            <div class="modal-head">
+                <h3 style="margin:0;">🌐 Доступні публічні чати акаунта</h3>
+                <button class="btn btn-gray" type="button" id="closePublicChatsModal">✕</button>
+            </div>
+            <div class="modal-body">
+                <div id="publicChatsStatus" style="font-size:13px;color:#52525b;margin-bottom:10px;">Очікування...</div>
+                <div id="publicChatsList"></div>
+            </div>
+            <div class="modal-foot">
+                <button class="btn btn-green" type="button" id="addSelectedPublicChatsBtn">Додати обрані</button>
+            </div>
+        </div>
     </div>
 
     <form id="actionForm" method="post" action="/send_or_schedule">
@@ -1115,6 +1326,80 @@ async def main_page(request: Request, msg: str = ""):
     </div>
     {SELECT_AND_UPLOAD_JS}
     """, uid=uid, active="main")
+
+
+@app.get("/chat/public_dialogs")
+async def chat_public_dialogs(request: Request, account: str = "acc_1"):
+    uid = parse_cookie_user(request)
+    if uid is None:
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+
+    acc_map = load_accounts()
+    acc_key = account if account in acc_map else normalize_account(account)
+    acc_info = acc_map.get(acc_key) if isinstance(acc_map.get(acc_key), dict) else {}
+    session_str = str((acc_info or {}).get("session_string") or "").strip()
+    if not session_str:
+        return JSONResponse({
+            "ok": False,
+            "error": "Для цього акаунта ще немає збереженої сесії. Авторизуй його у вкладці «Акаунти»."
+        })
+
+    existing_chats = load_data(KEY_CHATS, [])
+    existing_keys = {str(c).strip().lower() for c in (existing_chats or [])}
+
+    try:
+        public_chats = await _tg_fetch_public_chats(session_str, existing_keys)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)})
+
+    return JSONResponse({"ok": True, "chats": public_chats})
+
+
+@app.post("/chat/batch_add_public")
+async def chat_batch_add_public(request: Request):
+    uid = parse_cookie_user(request)
+    if uid is None:
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+
+    raw_items = payload.get("chats") if isinstance(payload, dict) else []
+    if not isinstance(raw_items, list):
+        raw_items = []
+
+    chats = load_data(KEY_CHATS, [])
+    if not isinstance(chats, list):
+        chats = []
+    labels = load_data(KEY_LABELS, {})
+    if not isinstance(labels, dict):
+        labels = {}
+
+    existing_lower = {str(c).strip().lower() for c in chats}
+    added_count = 0
+
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        raw_user = str(item.get("username") or "").strip()
+        title = str(item.get("title") or "").strip()
+        try:
+            norm = normalize_chat_id(raw_user)
+        except ValueError:
+            continue
+        norm_str = str(norm)
+        if norm_str.lower() not in existing_lower:
+            chats.append(norm)
+            existing_lower.add(norm_str.lower())
+            added_count += 1
+        if title:
+            labels[norm_str] = {"title": title, "manual": True}
+
+    save_data(KEY_CHATS, chats)
+    save_data(KEY_LABELS, labels)
+    return JSONResponse({"ok": True, "added_count": added_count})
 
 
 @app.get("/cabinet", response_class=HTMLResponse)
@@ -1441,15 +1726,6 @@ async def chat_edit_id(request: Request, old_key: str = Form(...), new_id: str =
     save_data(KEY_SCHEDULE, jobs)
 
     return msg_redirect(f"ID змінено на {new_key}")
-
-
-@app.post("/chat/sync")
-async def chat_sync(request: Request):
-    uid = parse_cookie_user(request)
-    if uid is None:
-        return RedirectResponse("/login", status_code=303)
-    push_command("sync_chats", owner_user_id=uid)
-    return RedirectResponse("/?msg=Запит+на+оновлення+назв+відправлено", status_code=303)
 
 
 @app.post("/send_or_schedule")
