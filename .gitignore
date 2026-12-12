@@ -1,0 +1,16 @@
+venv/
+__pycache__/
+*.pyc
+.env
+*.session
+*.session-journal
+images_*/
+images/
+catalog_*.json
+catalog.json
+authorized_users.json
+chat_labels.json
+last_report.json
+send_history.json
+command_queue.json
+bot_result.json
