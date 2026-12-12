@@ -176,7 +176,7 @@ def image_src_url(user_id: int, image_ref: str) -> str:
     return f"/media/{user_id}/{quote_plus(fname)}" if fname else ""
 
 
-SELECT_ALL_JS = """<script>
+FOLDER_AND_SELECT_JS = """<script>
 (function () {
   function boxes(name) {
     return Array.prototype.slice.call(document.querySelectorAll('input[type="checkbox"][name="' + name + '"]'));
@@ -202,6 +202,122 @@ SELECT_ALL_JS = """<script>
     boxes(name).forEach(function (x) { x.addEventListener('change', function () { sync(name); }); });
     sync(name);
   });
+
+  // Вибір папки з ПК + клік по картинці з підсвіткою зеленим контуром
+  var folderInput = document.getElementById('folderInput');
+  var imagesGrid = document.getElementById('imagesGrid');
+  var folderStatus = document.getElementById('folderStatus');
+  var selectedImages = new Map();
+  var activeObjectUrls = [];
+
+  function updateFolderStatus(totalCount) {
+    if (!folderStatus) return;
+    folderStatus.textContent = 'Картинок у папці: ' + totalCount + ' | Вибрано зеленим: ' + selectedImages.size;
+  }
+
+  if (folderInput && imagesGrid && folderStatus) {
+    folderInput.addEventListener('change', function (event) {
+      activeObjectUrls.forEach(function (url) { URL.revokeObjectURL(url); });
+      activeObjectUrls = [];
+      selectedImages.clear();
+      imagesGrid.innerHTML = '';
+
+      var allFiles = Array.prototype.slice.call(event.target.files || []);
+      var imageFiles = allFiles.filter(function (f) { return f.type && f.type.indexOf('image/') === 0; });
+
+      if (!imageFiles.length) {
+        folderStatus.textContent = 'У вибраній папці немає картинок';
+        return;
+      }
+
+      updateFolderStatus(imageFiles.length);
+
+      imageFiles.forEach(function (file, idx) {
+        var key = (file.webkitRelativePath || file.name) + '_' + file.size + '_' + idx;
+        var previewUrl = URL.createObjectURL(file);
+        activeObjectUrls.push(previewUrl);
+
+        var card = document.createElement('div');
+        card.className = 'img-card';
+
+        var img = document.createElement('img');
+        img.src = previewUrl;
+        img.alt = file.name;
+        img.title = file.webkitRelativePath || file.name;
+
+        card.addEventListener('click', function () {
+          var isSel = card.classList.toggle('selected');
+          if (isSel) {
+            selectedImages.set(key, file);
+          } else {
+            selectedImages.delete(key);
+          }
+          updateFolderStatus(imageFiles.length);
+        });
+
+        card.appendChild(img);
+        imagesGrid.appendChild(card);
+      });
+    });
+  }
+
+  // Підв'язка під основну форму відправки/розкладу
+  var actionForm = document.getElementById('actionForm');
+  var isSubmittingFolder = false;
+
+  if (actionForm) {
+    actionForm.addEventListener('submit', function (e) {
+      if (isSubmittingFolder) return;
+      if (!selectedImages.size) return;
+
+      e.preventDefault();
+      var submitter = e.submitter;
+      var modeVal = (submitter && submitter.value) ? submitter.value : 'now';
+      var textInput = document.getElementById('folderPostText');
+      var batchText = textInput ? textInput.value : '';
+
+      var fd = new FormData();
+      fd.append('text', batchText);
+      selectedImages.forEach(function (file) {
+        fd.append('files', file, file.name);
+      });
+
+      if (folderStatus) {
+        folderStatus.textContent = 'Завантажую обрані картинки у базу...';
+      }
+
+      fetch('/post/batch_add', {
+        method: 'POST',
+        body: fd,
+        credentials: 'same-origin'
+      })
+        .then(function (resp) { return resp.json(); })
+        .then(function (data) {
+          var createdIds = (data && Array.isArray(data.created_ids)) ? data.created_ids : [];
+          createdIds.forEach(function (pid) {
+            var hid = document.createElement('input');
+            hid.type = 'hidden';
+            hid.name = 'posts';
+            hid.value = pid;
+            actionForm.appendChild(hid);
+          });
+
+          var modeHidden = document.createElement('input');
+          modeHidden.type = 'hidden';
+          modeHidden.name = 'mode';
+          modeHidden.value = modeVal;
+          actionForm.appendChild(modeHidden);
+
+          isSubmittingFolder = true;
+          actionForm.submit();
+        })
+        .catch(function () {
+          if (folderStatus) {
+            folderStatus.textContent = 'Помилка завантаження картинок із папки';
+          }
+        });
+    });
+  }
 })();
 </script>"""
 
@@ -370,6 +486,61 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         font-weight: 700;
         margin-top: 6px;
     }}
+    input[type="checkbox"].big-check {{
+        width: 24px;
+        height: 24px;
+        cursor: pointer;
+        accent-color: #16a34a;
+        flex-shrink: 0;
+    }}
+    .folder-controls {{
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+        margin-bottom: 10px;
+    }}
+    .btn-folder {{
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 9px 14px;
+        border-radius: 8px;
+        background: #2563eb;
+        color: #ffffff;
+        font-weight: 600;
+        font-size: 14px;
+        cursor: pointer;
+        border: none;
+    }}
+    .btn-folder:hover {{
+        background: #1d4ed8;
+    }}
+    .images-grid {{
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+        gap: 10px;
+        margin-top: 10px;
+    }}
+    .img-card {{
+        border: 3px solid transparent;
+        border-radius: 10px;
+        overflow: hidden;
+        cursor: pointer;
+        background: #111827;
+        transition: border-color 0.15s ease, box-shadow 0.15s ease;
+        user-select: none;
+    }}
+    .img-card img {{
+        display: block;
+        width: 100%;
+        height: 100px;
+        object-fit: cover;
+    }}
+    .img-card.selected {{
+        border-color: #16a34a;
+        box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.35);
+    }}
 </style>
 </head>
 <body>
@@ -434,7 +605,7 @@ async def main_page(request: Request, msg: str = ""):
         img_tag = f'<img src="{esc(src)}" alt="">' if src else ""
         post_cards.append(f"""
         <div class="pick-card">
-            <input type="checkbox" name="posts" value="{esc(pid)}" form="actionForm" style="transform:scale(1.25);">
+            <input type="checkbox" class="big-check" name="posts" value="{esc(pid)}" form="actionForm">
             {img_tag}
             <div style="flex:1;min-width:0;">
                 <div><strong>{esc(pid)}</strong></div>
@@ -450,7 +621,7 @@ async def main_page(request: Request, msg: str = ""):
         cname = get_chat_name(c)
         chat_cards.append(f"""
         <div class="pick-card">
-            <input type="checkbox" name="chats" value="{esc(ckey)}" form="actionForm" style="transform:scale(1.25);">
+            <input type="checkbox" class="big-check" name="chats" value="{esc(ckey)}" form="actionForm">
             <div style="flex:1;min-width:0;">
                 <div><strong>{esc(cname)}</strong></div>
                 <div style="color:#94a3b8;font-size:12px;"><code>{esc(ckey)}</code></div>
@@ -545,14 +716,32 @@ async def main_page(request: Request, msg: str = ""):
             <div class="box">
                 <div class="row" style="justify-content:space-between;margin-bottom:10px;">
                     <h3 style="margin:0;">🖼 1. Обери картинки</h3>
-                    <label style="font-size:13px;color:#cbd5e1;"><input type="checkbox" id="all_posts" style="transform:scale(1.2);"> Вибрати всі <span id="cnt_posts" style="color:#94a3b8;"></span></label>
+                    <label style="font-size:13px;color:#cbd5e1;display:inline-flex;align-items:center;gap:6px;">
+                        <input type="checkbox" class="big-check" id="all_posts">
+                        <span>Вибрати всі <span id="cnt_posts" style="color:#94a3b8;"></span></span>
+                    </label>
                 </div>
+
+                <div class="folder-controls">
+                    <label class="btn-folder">
+                        <span>📁 Обрати папку з ПК</span>
+                        <input type="file" id="folderInput" webkitdirectory directory multiple accept="image/*" hidden>
+                    </label>
+                    <input type="text" id="folderPostText" placeholder="Текст для картинок з папки (необов'язково)" style="max-width:250px;">
+                    <span id="folderStatus" style="font-size:13px;color:#94a3b8;">Папку ще не обрано</span>
+                </div>
+                <div id="imagesGrid" class="images-grid"></div>
+
+                <hr style="border:none;border-top:1px solid #334155;margin:14px 0;">
                 {"".join(post_cards) if post_cards else "<p style='color:#94a3b8;'>Картинок поки немає.</p>"}
             </div>
             <div class="box">
                 <div class="row" style="justify-content:space-between;margin-bottom:10px;">
                     <h3 style="margin:0;">💬 2. Обери чати</h3>
-                    <label style="font-size:13px;color:#cbd5e1;"><input type="checkbox" id="all_chats" style="transform:scale(1.2);"> Вибрати всі <span id="cnt_chats" style="color:#94a3b8;"></span></label>
+                    <label style="font-size:13px;color:#cbd5e1;display:inline-flex;align-items:center;gap:6px;">
+                        <input type="checkbox" class="big-check" id="all_chats">
+                        <span>Вибрати всі <span id="cnt_chats" style="color:#94a3b8;"></span></span>
+                    </label>
                 </div>
                 {"".join(chat_cards) if chat_cards else "<p style='color:#94a3b8;'>Чатів поки немає.</p>"}
             </div>
@@ -577,13 +766,13 @@ async def main_page(request: Request, msg: str = ""):
                     <label><input type="radio" name="sched_mode" value="date"> У конкретну дату</label>
                 </div>
                 <div class="row" style="margin-bottom:8px;">
-                    <label><input type="checkbox" name="days" value="0"> Пн</label>
-                    <label><input type="checkbox" name="days" value="1"> Вт</label>
-                    <label><input type="checkbox" name="days" value="2"> Ср</label>
-                    <label><input type="checkbox" name="days" value="3"> Чт</label>
-                    <label><input type="checkbox" name="days" value="4"> Пт</label>
-                    <label><input type="checkbox" name="days" value="5"> Сб</label>
-                    <label><input type="checkbox" name="days" value="6"> Нд</label>
+                    <label><input type="checkbox" class="big-check" name="days" value="0"> Пн</label>
+                    <label><input type="checkbox" class="big-check" name="days" value="1"> Вт</label>
+                    <label><input type="checkbox" class="big-check" name="days" value="2"> Ср</label>
+                    <label><input type="checkbox" class="big-check" name="days" value="3"> Чт</label>
+                    <label><input type="checkbox" class="big-check" name="days" value="4"> Пт</label>
+                    <label><input type="checkbox" class="big-check" name="days" value="5"> Сб</label>
+                    <label><input type="checkbox" class="big-check" name="days" value="6"> Нд</label>
                 </div>
                 <div class="row">
                     <label>Дата: <input type="date" name="date_str" style="width:170px;"></label>
@@ -598,7 +787,7 @@ async def main_page(request: Request, msg: str = ""):
         <h3 style="margin-top:0;">🕒 Розклад</h3>
         {"".join(job_items) if job_items else "<p style='color:#94a3b8;'>Поки порожньо.</p>"}
     </div>
-    {SELECT_ALL_JS}
+    {FOLDER_AND_SELECT_JS}
     """, uid=uid, active="main")
 
 
@@ -775,6 +964,40 @@ async def post_add(
     items.append({"id": post_id, "image": img_ref, "text": text.strip()})
     save_catalog(uid, items)
     return RedirectResponse("/?msg=Картинку+додано", status_code=303)
+
+
+@app.post("/post/batch_add")
+async def post_batch_add(
+    request: Request,
+    text: str = Form(""),
+    files: List[UploadFile] = File(...),
+):
+    uid = parse_cookie_user(request)
+    if uid is None:
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    items = load_catalog(uid)
+    existing_ids = {x["id"] for x in items}
+    created_ids = []
+
+    for f in files:
+        base_title = os.path.splitext(os.path.basename(f.filename or "Картинка"))[0]
+        post_id = make_unique_post_id(base_title, existing_ids)
+        existing_ids.add(post_id)
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        orig_ext = os.path.splitext(f.filename or "")[1].lower()
+        if orig_ext not in {".jpg", ".jpeg", ".png", ".webp"}:
+            orig_ext = ".jpg"
+        fname = f"{safe_filename_part(post_id)}_{stamp}{orig_ext}"
+        raw_bytes = await f.read()
+        img_ref = supabase_store.upload_post_image(uid, fname, raw_bytes, f.content_type)
+        items.append({"id": post_id, "image": img_ref, "text": text.strip()})
+        created_ids.append(post_id)
+
+    if created_ids:
+        save_catalog(uid, items)
+
+    return JSONResponse({"ok": True, "created_ids": created_ids})
 
 
 @app.post("/post/delete")
