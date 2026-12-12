@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import os
@@ -9,6 +10,9 @@ from urllib.parse import quote_plus
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, Form, UploadFile, File
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse
+from telethon import TelegramClient
+from telethon.errors import SessionPasswordNeededError
+from telethon.sessions import StringSession
 
 import schedule_rules
 import supabase_store
@@ -21,20 +25,19 @@ ACCESS_PASSWORD = os.getenv("BOT_ACCESS_PASSWORD", "1234")
 SESSION_SECRET = os.getenv("WEB_SECRET", ACCESS_PASSWORD + "_hr_simple_secret")
 DEFAULT_UID = 1
 
-ACCOUNTS = [
-    ("acc_1", "Акаунт 1"),
-    ("acc_2", "Акаунт 2"),
-]
-ACCOUNT_TITLES = dict(ACCOUNTS)
+TG_API_ID_RAW = (os.getenv("TG_API_ID") or os.getenv("API_ID") or "").strip()
+TG_API_HASH = (os.getenv("TG_API_HASH") or os.getenv("API_HASH") or "").strip()
+
+DEFAULT_ACCOUNTS = {
+    "acc_1": {"title": "Акаунт 1", "phone": "", "session_string": ""},
+    "acc_2": {"title": "Акаунт 2", "phone": "", "session_string": ""},
+}
 
 
-def normalize_account(raw: str | None) -> str:
-    val = (raw or "").strip()
-    return val if val in ACCOUNT_TITLES else "acc_1"
-
-
-def account_label(raw: str | None) -> str:
-    return ACCOUNT_TITLES.get(normalize_account(raw), "Акаунт 1")
+def get_tg_api_credentials() -> tuple[int, str]:
+    if not TG_API_ID_RAW.isdigit() or not TG_API_HASH:
+        raise ValueError("Не задано TG_API_ID / TG_API_HASH у змінних середовища (.env)")
+    return int(TG_API_ID_RAW), TG_API_HASH
 
 
 def password_ok(password: str) -> bool:
@@ -47,9 +50,11 @@ KEY_SCHEDULE = "schedule_jobs"
 KEY_HISTORY = "send_history"
 KEY_QUEUE = "command_queue"
 KEY_RESULT = "bot_result"
+KEY_ACCOUNTS = "tg_accounts"
+KEY_AUTH_PENDING = "tg_auth_pending"
 
 
-app = FastAPI(title="HR Відправка")
+app = FastAPI(title="HatchTech · HR Відправка")
 
 
 def load_data(key: str, default):
@@ -58,6 +63,37 @@ def load_data(key: str, default):
 
 def save_data(key: str, data):
     supabase_store.save_store(key, data)
+
+
+def load_accounts() -> dict:
+    raw = load_data(KEY_ACCOUNTS, None)
+    if not isinstance(raw, dict) or not raw:
+        save_data(KEY_ACCOUNTS, DEFAULT_ACCOUNTS)
+        return dict(DEFAULT_ACCOUNTS)
+    return raw
+
+
+def save_accounts(acc_map: dict):
+    save_data(KEY_ACCOUNTS, acc_map)
+
+
+def normalize_account(raw: str | None) -> str:
+    acc_map = load_accounts()
+    val = (raw or "").strip()
+    if val in acc_map:
+        return val
+    return next(iter(acc_map.keys()), "acc_1")
+
+
+def account_label(raw: str | None) -> str:
+    acc_map = load_accounts()
+    key = normalize_account(raw)
+    item = acc_map.get(key)
+    if isinstance(item, dict) and item.get("title"):
+        return str(item["title"])
+    if isinstance(item, str) and item.strip():
+        return item.strip()
+    return key
 
 
 def make_cookie_token() -> str:
@@ -162,8 +198,9 @@ def normalize_chat_id(raw: str):
     raise ValueError("Невірний ID. Приклад: -5514894896, -1001234567890 або @username")
 
 
-def msg_redirect(text: str) -> RedirectResponse:
-    return RedirectResponse("/?msg=" + quote_plus(text), status_code=303)
+def msg_redirect(text: str, path: str = "/") -> RedirectResponse:
+    sep = "&" if "?" in path else "?"
+    return RedirectResponse(f"{path}{sep}msg=" + quote_plus(text), status_code=303)
 
 
 def image_src_url(user_id: int, image_ref: str) -> str:
@@ -174,6 +211,27 @@ def image_src_url(user_id: int, image_ref: str) -> str:
         return ref
     fname = os.path.basename(ref)
     return f"/media/{user_id}/{quote_plus(fname)}" if fname else ""
+
+
+def _resolve_logo_path() -> str | None:
+    candidates = [
+        "хечтек.png",
+        "hatchtech.png",
+        os.path.join("assets", "hatchtech.png"),
+        os.path.join("static", "hatchtech.png"),
+    ]
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+@app.get("/brand-logo")
+async def brand_logo():
+    p = _resolve_logo_path()
+    if p:
+        return FileResponse(p)
+    return JSONResponse({"error": "logo not found"}, status_code=404)
 
 
 SELECT_AND_UPLOAD_JS = """<script>
@@ -307,12 +365,18 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
     top = ""
     if uid is not None:
         m_cls = "nav-btn active" if active == "main" else "nav-btn"
+        a_cls = "nav-btn active" if active == "accounts" else "nav-btn"
         c_cls = "nav-btn active" if active == "cabinet" else "nav-btn"
+        logo_html = '<img src="/brand-logo" alt="HatchTech" class="brand-logo">' if _resolve_logo_path() else ""
         top = f"""
         <div class="bar">
             <div class="row" style="gap:12px;">
-                <strong>HR Відправка</strong>
+                <div class="brand-wrap">
+                    {logo_html}
+                    <span class="brand-tag">HR Відправка</span>
+                </div>
                 <a href="/" class="{m_cls}">🖼 Головна</a>
+                <a href="/accounts" class="{a_cls}">🔐 Акаунти</a>
                 <a href="/cabinet" class="{c_cls}">👤 Кабінет і Звіт</a>
             </div>
             <div><a href="/logout" class="link-out">Вийти</a></div>
@@ -323,13 +387,25 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>HR Відправка</title>
+<title>HatchTech · HR Відправка</title>
 <style>
+    :root {{
+        --ht-crimson: #c80e36;
+        --ht-crimson-dark: #9f0929;
+        --ht-orange: #f5820d;
+        --ht-yellow: #ffd100;
+        --ht-bg: #f6f7f9;
+        --ht-surface: #ffffff;
+        --ht-surface-alt: #fafafa;
+        --ht-border: #e5e7eb;
+        --ht-text: #18181b;
+        --ht-muted: #52525b;
+    }}
     body {{
         margin: 0;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        background: #0f172a;
-        color: #f1f5f9;
+        background: var(--ht-bg);
+        color: var(--ht-text);
     }}
     .bar {{
         display: flex;
@@ -337,30 +413,55 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         justify-content: space-between;
         align-items: center;
         gap: 10px;
-        padding: 12px 20px;
-        background: #1e293b;
-        border-bottom: 1px solid #334155;
+        padding: 10px 20px;
+        background: var(--ht-surface);
+        border-bottom: 3px solid var(--ht-crimson);
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+    }}
+    .brand-wrap {{
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        margin-right: 6px;
+    }}
+    .brand-logo {{
+        height: 36px;
+        width: auto;
+        display: block;
+    }}
+    .brand-tag {{
+        font-size: 13px;
+        font-weight: 700;
+        color: var(--ht-crimson);
+        background: #fff1f3;
+        border: 1px solid #fecdd3;
+        padding: 4px 10px;
+        border-radius: 999px;
     }}
     .nav-btn {{
-        color: #cbd5e1;
+        color: var(--ht-muted);
         text-decoration: none;
-        padding: 6px 12px;
+        padding: 7px 12px;
         border-radius: 8px;
         font-size: 14px;
         font-weight: 600;
+        transition: background 0.15s ease, color 0.15s ease;
     }}
     .nav-btn.active, .nav-btn:hover {{
-        background: #3b82f6;
+        background: var(--ht-crimson);
         color: #fff;
     }}
-    .link-out {{ color: #94a3b8; text-decoration: none; font-size: 14px; }}
-    .wrap {{ max-width: 1080px; margin: 20px auto; padding: 0 14px; }}
+    .link-out {{ color: var(--ht-muted); text-decoration: none; font-size: 14px; font-weight: 600; }}
+    .link-out:hover {{ color: var(--ht-crimson); }}
+    .wrap {{ max-width: 1120px; margin: 20px auto; padding: 0 14px; }}
     .box {{
-        background: #1e293b;
-        border: 1px solid #334155;
+        background: var(--ht-surface);
+        border: 1px solid var(--ht-border);
+        border-top: 3px solid var(--ht-orange);
         border-radius: 12px;
         padding: 16px;
         margin-bottom: 16px;
+        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.03);
     }}
     .two-col {{ display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }}
     @media (max-width: 760px) {{ .two-col {{ grid-template-columns: 1fr; }} }}
@@ -368,8 +469,8 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         display: flex;
         gap: 10px;
         align-items: center;
-        background: #0f172a;
-        border: 2px solid #334155;
+        background: var(--ht-surface-alt);
+        border: 2px solid var(--ht-border);
         border-radius: 10px;
         padding: 8px;
         margin-bottom: 8px;
@@ -380,7 +481,8 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
     }}
     .pick-card.selected {{
         border-color: #16a34a;
-        box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.3);
+        background: #f0fdf4;
+        box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.22);
     }}
     .pick-card img {{
         width: 64px;
@@ -394,11 +496,10 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         box-sizing: border-box;
         padding: 9px 11px;
         border-radius: 8px;
-        border: 1px solid #475569;
-        background: #0f172a;
-        color: #f1f5f9;
+        border: 1px solid #cbd5e1;
+        background: #ffffff;
+        color: var(--ht-text);
         font-size: 14px;
-        color-scheme: dark;
     }}
     .btn {{
         border: none;
@@ -408,42 +509,79 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         font-weight: 600;
         cursor: pointer;
         color: #fff;
-        background: #3b82f6;
+        background: var(--ht-crimson);
         text-decoration: none;
         display: inline-block;
+        transition: background 0.15s ease;
     }}
-    .btn-green {{ background: #10b981; }}
-    .btn-red {{ background: #ef4444; padding: 6px 10px; font-size: 12px; }}
-    .btn-gray {{ background: #475569; padding: 6px 10px; font-size: 12px; }}
+    .btn:hover {{ background: var(--ht-crimson-dark); }}
+    .btn-green {{ background: #16a34a; }}
+    .btn-green:hover {{ background: #15803d; }}
+    .btn-amber {{ background: var(--ht-orange); color: #fff; }}
+    .btn-amber:hover {{ background: #d97006; }}
+    .btn-red {{ background: #dc2626; padding: 6px 10px; font-size: 12px; }}
+    .btn-red:hover {{ background: #b91c1c; }}
+    .btn-gray {{ background: #e4e4e7; color: #27272a; padding: 6px 10px; font-size: 12px; }}
+    .btn-gray:hover {{ background: #d4d4d8; }}
     .row {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }}
     .notice {{
-        background: #064e3b;
-        border: 1px solid #10b981;
-        color: #d1fae5;
+        background: #ecfdf5;
+        border: 1px solid #16a34a;
+        color: #14532d;
         padding: 10px 14px;
         border-radius: 10px;
         margin-bottom: 14px;
+        font-weight: 500;
+    }}
+    .err-notice {{
+        background: #fef2f2;
+        border: 1px solid #dc2626;
+        color: #991b1b;
+        padding: 10px 14px;
+        border-radius: 10px;
+        margin-bottom: 14px;
+        font-weight: 500;
     }}
     .sched-row {{
         display: flex;
         justify-content: space-between;
         align-items: center;
         gap: 10px;
-        background: #0f172a;
-        border: 1px solid #334155;
+        background: var(--ht-surface-alt);
+        border: 1px solid var(--ht-border);
         border-radius: 10px;
         padding: 10px 12px;
         margin-bottom: 8px;
     }}
     .acc-badge {{
         display: inline-block;
-        background: #1d4ed8;
-        color: #eff6ff;
+        background: var(--ht-crimson);
+        color: #ffffff;
         border-radius: 6px;
         padding: 2px 8px;
         font-size: 12px;
         font-weight: 600;
         margin-right: 6px;
+    }}
+    .ok-pill {{
+        display: inline-block;
+        background: #dcfce7;
+        color: #166534;
+        border: 1px solid #86efac;
+        border-radius: 999px;
+        padding: 2px 9px;
+        font-size: 12px;
+        font-weight: 600;
+    }}
+    .warn-pill {{
+        display: inline-block;
+        background: #fef9c3;
+        color: #854d0e;
+        border: 1px solid #fde047;
+        border-radius: 999px;
+        padding: 2px 9px;
+        font-size: 12px;
+        font-weight: 600;
     }}
     .stats-grid {{
         display: grid;
@@ -451,8 +589,9 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         gap: 12px;
     }}
     .stat-card {{
-        background: #0f172a;
-        border: 1px solid #334155;
+        background: var(--ht-surface-alt);
+        border: 1px solid var(--ht-border);
+        border-left: 4px solid var(--ht-crimson);
         border-radius: 10px;
         padding: 14px;
     }}
@@ -474,7 +613,7 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         gap: 8px;
         padding: 9px 14px;
         border-radius: 8px;
-        background: #2563eb;
+        background: var(--ht-orange);
         color: #ffffff;
         font-weight: 600;
         font-size: 14px;
@@ -482,7 +621,13 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         border: none;
     }}
     .btn-folder:hover {{
-        background: #1d4ed8;
+        background: #d97006;
+    }}
+    code {{
+        background: #f1f5f9;
+        color: #0f172a;
+        padding: 2px 6px;
+        border-radius: 5px;
     }}
 </style>
 </head>
@@ -495,12 +640,51 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
 </html>"""
 
 
+async def _tg_send_code(phone: str) -> tuple[str, str]:
+    api_id, api_hash = get_tg_api_credentials()
+    client = TelegramClient(StringSession(), api_id, api_hash)
+    await client.connect()
+    try:
+        sent = await client.send_code_request(phone)
+        temp_session = client.session.save()
+        return sent.phone_code_hash, temp_session
+    finally:
+        await client.disconnect()
+
+
+async def _tg_verify_code(
+    phone: str,
+    phone_code_hash: str,
+    temp_session: str,
+    code: str,
+    password_2fa: str = "",
+) -> str:
+    api_id, api_hash = get_tg_api_credentials()
+    client = TelegramClient(StringSession(temp_session), api_id, api_hash)
+    await client.connect()
+    try:
+        try:
+            await client.sign_in(phone=phone, code=code.strip(), phone_code_hash=phone_code_hash)
+        except SessionPasswordNeededError:
+            if not password_2fa.strip():
+                raise ValueError("Акаунт захищено хмарним паролем (2FA). Введіть пароль у поле 2FA.")
+            await client.sign_in(password=password_2fa.strip())
+        return client.session.save()
+    finally:
+        await client.disconnect()
+
+
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(err: str = ""):
-    err_box = f'<p style="color:#fca5a5;">{esc(err)}</p>' if err else ""
+    err_box = f'<div class="err-notice">{esc(err)}</div>' if err else ""
+    logo_html = (
+        '<div style="text-align:center;margin-bottom:14px;"><img src="/brand-logo" alt="HatchTech" style="max-height:58px;width:auto;"></div>'
+        if _resolve_logo_path() else ""
+    )
     return page_html(f"""
-    <div class="box" style="max-width:380px;margin:70px auto;">
-        <h2 style="margin-top:0;">Вхід у панель</h2>
+    <div class="box" style="max-width:390px;margin:60px auto;">
+        {logo_html}
+        <h2 style="margin-top:0;text-align:center;">Вхід у панель</h2>
         {err_box}
         <form method="post" action="/login">
             <p><label>Пароль</label><input type="password" name="password" autofocus required></p>
@@ -515,6 +699,7 @@ async def login_submit(password: str = Form(...)):
     if not password_ok(password):
         return RedirectResponse("/login?err=Невірний+пароль", status_code=303)
     load_catalog(DEFAULT_UID)
+    load_accounts()
     resp = RedirectResponse("/", status_code=303)
     resp.set_cookie("hr_auth", make_cookie_token(), httponly=True, max_age=60 * 60 * 24 * 30)
     return resp
@@ -527,6 +712,195 @@ async def logout():
     return resp
 
 
+@app.get("/accounts", response_class=HTMLResponse)
+async def accounts_page(request: Request, msg: str = "", err: str = ""):
+    uid = parse_cookie_user(request)
+    if uid is None:
+        return RedirectResponse("/login", status_code=303)
+
+    acc_map = load_accounts()
+    pending = load_data(KEY_AUTH_PENDING, {})
+    if not isinstance(pending, dict):
+        pending = {}
+
+    notice_html = f'<div class="notice">✅ {esc(msg)}</div>' if msg else ""
+    err_box = f'<div class="err-notice">⚠️ {esc(err)}</div>' if err else ""
+
+    pending_slot = pending.get("slot_key", "")
+    pending_phone = pending.get("phone", "")
+    pending_title = pending.get("title", "")
+    code_form_html = ""
+    if pending.get("phone_code_hash") and pending_slot:
+        code_form_html = f"""
+        <div style="margin-top:14px;padding:12px;border:2px solid #f5820d;border-radius:10px;background:#fffbeb;">
+            <h4 style="margin:0 0 8px 0;">2. Підтвердження коду для «{esc(pending_title)}» ({esc(pending_phone)})</h4>
+            <form method="post" action="/accounts/verify_code" class="row">
+                <input type="hidden" name="slot_key" value="{esc(pending_slot)}">
+                <input type="text" name="code" placeholder="Код із Telegram (напр. 12345)" required style="max-width:210px;">
+                <input type="password" name="password_2fa" placeholder="Хмарний пароль 2FA (якщо є)" style="max-width:230px;">
+                <button class="btn btn-green" type="submit">Підтвердити і зберегти сесію</button>
+            </form>
+        </div>
+        """
+
+    cards_html = []
+    for key, info in acc_map.items():
+        if not isinstance(info, dict):
+            info = {"title": str(info), "phone": "", "session_string": ""}
+        title = str(info.get("title") or key)
+        phone = str(info.get("phone") or "—")
+        has_sess = bool((info.get("session_string") or "").strip())
+        badge = '<span class="ok-pill">Авторизовано (сесія активна)</span>' if has_sess else '<span class="warn-pill">Сесію не підключено</span>'
+        cards_html.append(f"""
+        <div class="pick-card" style="justify-content:space-between;flex-wrap:wrap;">
+            <div>
+                <div><strong>{esc(title)}</strong> <code>{esc(key)}</code> {badge}</div>
+                <div style="color:#52525b;font-size:13px;margin-top:3px;">Телефон: {esc(phone)}</div>
+            </div>
+            <div class="row" style="gap:6px;">
+                <form method="post" action="/accounts/rename" class="row" style="gap:6px;margin:0;">
+                    <input type="hidden" name="slot_key" value="{esc(key)}">
+                    <input type="text" name="title" value="{esc(title)}" style="width:150px;padding:6px 8px;font-size:12px;">
+                    <button class="btn btn-gray" type="submit">Зберегти назву</button>
+                </form>
+                <form method="post" action="/accounts/delete" style="margin:0;" onsubmit="return confirm('Видалити акаунт зі списку?');">
+                    <input type="hidden" name="slot_key" value="{esc(key)}">
+                    <button class="btn btn-red" type="submit">✕</button>
+                </form>
+            </div>
+        </div>
+        """)
+
+    return page_html(f"""
+    {notice_html}
+    {err_box}
+
+    <div class="box">
+        <h2 style="margin-top:0;">🔐 Авторизація Telegram-акаунтів для відправки</h2>
+        <p style="color:#52525b;font-size:14px;margin-top:0;">
+            Вкажи назву акаунта (наприклад, <em>HR Менеджер</em>) та номер у міжнародному форматі (<code>+380...</code>), щоб отримати код у Telegram і зберегти сесію у базі.
+        </p>
+
+        <form method="post" action="/accounts/send_code" class="row">
+            <input type="text" name="title" placeholder="Назва (напр. Акаунт 3 / HR Олена)" required style="max-width:240px;">
+            <input type="text" name="phone" value="{esc(pending_phone)}" placeholder="+380XXXXXXXXX" required style="max-width:210px;">
+            <button class="btn btn-amber" type="submit">Надіслати код у Telegram</button>
+        </form>
+        {code_form_html}
+    </div>
+
+    <div class="box">
+        <h3 style="margin-top:0;">📋 Підключені акаунти</h3>
+        {"".join(cards_html) if cards_html else "<p style='color:#52525b;'>Акаунтів поки немає.</p>"}
+    </div>
+    """, uid=uid, active="accounts")
+
+
+@app.post("/accounts/send_code")
+async def accounts_send_code(
+    request: Request,
+    title: str = Form(...),
+    phone: str = Form(...),
+):
+    uid = parse_cookie_user(request)
+    if uid is None:
+        return RedirectResponse("/login", status_code=303)
+
+    clean_phone = re.sub(r"[^\d+]", "", (phone or "").strip())
+    if not clean_phone.startswith("+") or len(re.sub(r"\D", "", clean_phone)) < 8:
+        return RedirectResponse("/accounts?err=" + quote_plus("Вкажи коректний номер телефону у форматі +380..."), status_code=303)
+
+    acc_map = load_accounts()
+    idx = len(acc_map) + 1
+    slot_key = f"acc_{idx}"
+    while slot_key in acc_map:
+        idx += 1
+        slot_key = f"acc_{idx}"
+
+    try:
+        phone_code_hash, temp_session = await _tg_send_code(clean_phone)
+    except Exception as e:
+        return RedirectResponse("/accounts?err=" + quote_plus(f"Помилка відправки коду: {e}"), status_code=303)
+
+    save_data(KEY_AUTH_PENDING, {
+        "slot_key": slot_key,
+        "title": title.strip() or f"Акаунт {idx}",
+        "phone": clean_phone,
+        "phone_code_hash": phone_code_hash,
+        "temp_session": temp_session,
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    return RedirectResponse("/accounts?msg=" + quote_plus(f"Код відправлено на {clean_phone}. Введіть його нижче."), status_code=303)
+
+
+@app.post("/accounts/verify_code")
+async def accounts_verify_code(
+    request: Request,
+    slot_key: str = Form(...),
+    code: str = Form(...),
+    password_2fa: str = Form(""),
+):
+    uid = parse_cookie_user(request)
+    if uid is None:
+        return RedirectResponse("/login", status_code=303)
+
+    pending = load_data(KEY_AUTH_PENDING, {})
+    if not isinstance(pending, dict) or not pending.get("phone_code_hash"):
+        return RedirectResponse("/accounts?err=" + quote_plus("Запит коду не знайдено або прострочений. Запросіть код заново."), status_code=303)
+
+    phone = str(pending.get("phone") or "")
+    phone_code_hash = str(pending.get("phone_code_hash") or "")
+    temp_session = str(pending.get("temp_session") or "")
+    title = str(pending.get("title") or slot_key)
+
+    try:
+        final_session = await _tg_verify_code(phone, phone_code_hash, temp_session, code, password_2fa)
+    except Exception as e:
+        return RedirectResponse("/accounts?err=" + quote_plus(f"Не вдалося увійти: {e}"), status_code=303)
+
+    acc_map = load_accounts()
+    acc_map[slot_key] = {
+        "title": title,
+        "phone": phone,
+        "session_string": final_session,
+    }
+    save_accounts(acc_map)
+    save_data(KEY_AUTH_PENDING, {})
+
+    return RedirectResponse("/accounts?msg=" + quote_plus(f"Акаунт «{title}» успішно авторизовано та збережено!"), status_code=303)
+
+
+@app.post("/accounts/rename")
+async def accounts_rename(
+    request: Request,
+    slot_key: str = Form(...),
+    title: str = Form(...),
+):
+    uid = parse_cookie_user(request)
+    if uid is None:
+        return RedirectResponse("/login", status_code=303)
+    acc_map = load_accounts()
+    if slot_key in acc_map and isinstance(acc_map[slot_key], dict):
+        acc_map[slot_key]["title"] = title.strip() or slot_key
+        save_accounts(acc_map)
+    return RedirectResponse("/accounts?msg=" + quote_plus("Назву акаунта оновлено"), status_code=303)
+
+
+@app.post("/accounts/delete")
+async def accounts_delete(
+    request: Request,
+    slot_key: str = Form(...),
+):
+    uid = parse_cookie_user(request)
+    if uid is None:
+        return RedirectResponse("/login", status_code=303)
+    acc_map = load_accounts()
+    if slot_key in acc_map:
+        acc_map.pop(slot_key)
+        save_accounts(acc_map)
+    return RedirectResponse("/accounts?msg=" + quote_plus("Акаунт видалено зі списку"), status_code=303)
+
+
 @app.get("/", response_class=HTMLResponse)
 async def main_page(request: Request, msg: str = ""):
     uid = parse_cookie_user(request)
@@ -537,6 +911,7 @@ async def main_page(request: Request, msg: str = ""):
     chats = load_data(KEY_CHATS, [])
     jobs = load_data(KEY_SCHEDULE, [])
     res = load_data(KEY_RESULT, {})
+    acc_map = load_accounts()
 
     notice_html = f'<div class="notice">✅ {esc(msg)}</div>' if msg else ""
 
@@ -552,7 +927,7 @@ async def main_page(request: Request, msg: str = ""):
             {img_tag}
             <div style="flex:1;min-width:0;">
                 <div><strong>{esc(pid)}</strong></div>
-                <div style="color:#94a3b8;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{esc(txt or "без тексту")}</div>
+                <div style="color:#52525b;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{esc(txt or "без тексту")}</div>
             </div>
             <button class="btn btn-red" type="submit" form="delPostForm" name="post_id" value="{esc(pid)}">✕</button>
         </div>
@@ -567,7 +942,7 @@ async def main_page(request: Request, msg: str = ""):
             <input type="checkbox" class="big-check" name="chats" value="{esc(ckey)}" form="actionForm">
             <div style="flex:1;min-width:0;">
                 <div><strong>{esc(cname)}</strong></div>
-                <div style="color:#94a3b8;font-size:12px;"><code>{esc(ckey)}</code></div>
+                <div style="color:#52525b;font-size:12px;"><code>{esc(ckey)}</code></div>
             </div>
             <div style="display:flex;flex-direction:column;gap:6px;">
                 <div class="row" style="gap:6px;margin:0;">
@@ -613,8 +988,8 @@ async def main_page(request: Request, msg: str = ""):
         """)
 
     account_options = "".join(
-        f'<option value="{esc(k)}">{esc(label)}</option>'
-        for k, label in ACCOUNTS
+        f'<option value="{esc(k)}">{esc((v.get("title") if isinstance(v, dict) else str(v)) or k)}</option>'
+        for k, v in acc_map.items()
     )
 
     last_status = res.get("message", "") if isinstance(res, dict) else ""
@@ -645,14 +1020,14 @@ async def main_page(request: Request, msg: str = ""):
             <input type="file" name="photo" accept="image/*" required style="max-width:240px;">
             <button class="btn btn-green" type="submit">Додати</button>
         </form>
-        <div style="border-top:1px solid #334155;padding-top:12px;" class="row">
+        <div style="border-top:1px solid #e5e7eb;padding-top:12px;" class="row">
             <label class="btn-folder">
                 <span>📁 Обрати папку з ПК</span>
                 <input type="file" id="addFolderInput" webkitdirectory directory multiple accept="image/*" hidden>
             </label>
             <input type="text" id="addFolderText" placeholder="Спільний текст для картинок із папки (необов'язково)" style="max-width:260px;">
             <button class="btn btn-green" type="button" id="uploadFolderBtn">Вивантажити папку</button>
-            <span id="addFolderInfo" style="font-size:13px;color:#94a3b8;">Папку ще не обрано</span>
+            <span id="addFolderInfo" style="font-size:13px;color:#52525b;">Папку ще не обрано</span>
         </div>
     </div>
 
@@ -677,23 +1052,23 @@ async def main_page(request: Request, msg: str = ""):
                     <h3 style="margin:0;">🖼 1. Обери картинки</h3>
                     <div class="row" style="gap:8px;">
                         {clear_posts_btn}
-                        <label style="font-size:13px;color:#cbd5e1;display:inline-flex;align-items:center;gap:6px;">
+                        <label style="font-size:13px;color:#27272a;display:inline-flex;align-items:center;gap:6px;">
                             <input type="checkbox" class="big-check" id="all_posts">
-                            <span>Вибрати всі <span id="cnt_posts" style="color:#94a3b8;"></span></span>
+                            <span>Вибрати всі <span id="cnt_posts" style="color:#52525b;"></span></span>
                         </label>
                     </div>
                 </div>
-                {"".join(post_cards) if post_cards else "<p style='color:#94a3b8;'>Картинок поки немає.</p>"}
+                {"".join(post_cards) if post_cards else "<p style='color:#52525b;'>Картинок поки немає.</p>"}
             </div>
             <div class="box">
                 <div class="row" style="justify-content:space-between;margin-bottom:10px;">
                     <h3 style="margin:0;">💬 2. Обери чати</h3>
-                    <label style="font-size:13px;color:#cbd5e1;display:inline-flex;align-items:center;gap:6px;">
+                    <label style="font-size:13px;color:#27272a;display:inline-flex;align-items:center;gap:6px;">
                         <input type="checkbox" class="big-check" id="all_chats">
-                        <span>Вибрати всі <span id="cnt_chats" style="color:#94a3b8;"></span></span>
+                        <span>Вибрати всі <span id="cnt_chats" style="color:#52525b;"></span></span>
                     </label>
                 </div>
-                {"".join(chat_cards) if chat_cards else "<p style='color:#94a3b8;'>Чатів поки немає.</p>"}
+                {"".join(chat_cards) if chat_cards else "<p style='color:#52525b;'>Чатів поки немає.</p>"}
             </div>
         </div>
 
@@ -702,14 +1077,15 @@ async def main_page(request: Request, msg: str = ""):
             <div class="row" style="margin-bottom:12px;">
                 <label style="display:flex;align-items:center;gap:8px;">
                     <span>Акаунт відправки:</span>
-                    <select name="account" style="width:190px;">
+                    <select name="account" style="width:210px;">
                         {account_options}
                     </select>
                 </label>
+                <a href="/accounts" class="btn btn-gray">+ Керувати акаунтами</a>
                 <button class="btn btn-green" type="submit" name="mode" value="now">🚀 Відправити зараз</button>
             </div>
-            <div style="border-top:1px solid #334155;padding-top:12px;">
-                <div style="color:#94a3b8;margin-bottom:8px;">Розклад (час за Києвом, піде з обраного вище акаунта):</div>
+            <div style="border-top:1px solid #e5e7eb;padding-top:12px;">
+                <div style="color:#52525b;margin-bottom:8px;">Розклад (час за Києвом, піде з обраного вище акаунта):</div>
                 <div class="row" style="margin-bottom:8px;">
                     <label><input type="radio" name="sched_mode" value="daily" checked> Щодня</label>
                     <label><input type="radio" name="sched_mode" value="days"> У вибрані дні тижня</label>
@@ -735,7 +1111,7 @@ async def main_page(request: Request, msg: str = ""):
 
     <div class="box">
         <h3 style="margin-top:0;">🕒 Розклад</h3>
-        {"".join(job_items) if job_items else "<p style='color:#94a3b8;'>Поки порожньо.</p>"}
+        {"".join(job_items) if job_items else "<p style='color:#52525b;'>Поки порожньо.</p>"}
     </div>
     {SELECT_AND_UPLOAD_JS}
     """, uid=uid, active="main")
@@ -791,17 +1167,17 @@ async def cabinet_page(request: Request, date: str = "", msg: str = ""):
         run_chats = int(h.get("chats", 0) or 0)
         run_rows.append(
             f"<tr>"
-            f"<td style='padding:8px;border-bottom:1px solid #1e293b;'>{run_time}</td>"
-            f"<td style='padding:8px;border-bottom:1px solid #1e293b;'><span class='acc-badge'>{run_acc}</span></td>"
-            f"<td style='padding:8px;border-bottom:1px solid #1e293b;'>{run_ok}</td>"
-            f"<td style='padding:8px;border-bottom:1px solid #1e293b;'>{run_fail}</td>"
-            f"<td style='padding:8px;border-bottom:1px solid #1e293b;'>{run_posts} постів · {run_chats} чатів</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;'>{run_time}</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;'><span class='acc-badge'>{run_acc}</span></td>"
+            f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;'>{run_ok}</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;'>{run_fail}</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;'>{run_posts} постів · {run_chats} чатів</td>"
             f"</tr>"
         )
 
     runs_table_html = (
         "<table style='width:100%;border-collapse:collapse;font-size:14px;'>"
-        "<thead><tr style='text-align:left;color:#94a3b8;border-bottom:1px solid #334155;'>"
+        "<thead><tr style='text-align:left;color:#52525b;border-bottom:1px solid #e5e7eb;'>"
         "<th style='padding:8px;'>Час</th>"
         "<th style='padding:8px;'>Акаунт</th>"
         "<th style='padding:8px;'>Успішно</th>"
@@ -811,7 +1187,7 @@ async def cabinet_page(request: Request, date: str = "", msg: str = ""):
         + "".join(run_rows)
         + "</tbody></table>"
         if run_rows
-        else "<p style='color:#94a3b8;margin:0;'>За обраний день відправок не було.</p>"
+        else "<p style='color:#52525b;margin:0;'>За обраний день відправок не було.</p>"
     )
 
     notice_html = f'<div class="notice">✅ {esc(msg)}</div>' if msg else ""
@@ -834,27 +1210,27 @@ async def cabinet_page(request: Request, date: str = "", msg: str = ""):
         </div>
         <div class="stats-grid">
             <div class="stat-card">
-                <div style="color:#94a3b8;font-size:13px;">Відправлено за день</div>
+                <div style="color:#52525b;font-size:13px;">Відправлено за день</div>
                 <div class="stat-val">{day_ok}</div>
             </div>
             <div class="stat-card">
-                <div style="color:#94a3b8;font-size:13px;">Помилок за день</div>
+                <div style="color:#52525b;font-size:13px;">Помилок за день</div>
                 <div class="stat-val">{day_fail}</div>
             </div>
             <div class="stat-card">
-                <div style="color:#94a3b8;font-size:13px;">Запусків за день</div>
+                <div style="color:#52525b;font-size:13px;">Запусків за день</div>
                 <div class="stat-val">{day_runs_count}</div>
             </div>
             <div class="stat-card">
-                <div style="color:#94a3b8;font-size:13px;">Моїх відправок за весь час</div>
+                <div style="color:#52525b;font-size:13px;">Моїх відправок за весь час</div>
                 <div class="stat-val">{my_total_ok}</div>
             </div>
             <div class="stat-card">
-                <div style="color:#94a3b8;font-size:13px;">Картинок у моїй базі</div>
+                <div style="color:#52525b;font-size:13px;">Картинок у моїй базі</div>
                 <div class="stat-val">{len(posts)}</div>
             </div>
             <div class="stat-card">
-                <div style="color:#94a3b8;font-size:13px;">Правил у розкладі</div>
+                <div style="color:#52525b;font-size:13px;">Правил у розкладі</div>
                 <div class="stat-val">{len(jobs)}</div>
             </div>
         </div>
@@ -869,13 +1245,13 @@ async def cabinet_page(request: Request, date: str = "", msg: str = ""):
         <div class="row" style="justify-content:space-between;margin-bottom:10px;">
             <div>
                 <h2 style="margin:0;">📊 Звіт по переглядах та реакціях</h2>
-                <div style="color:#94a3b8;font-size:12px;margin-top:4px;">Оновлено: {report_updated}</div>
+                <div style="color:#52525b;font-size:12px;margin-top:4px;">Оновлено: {report_updated}</div>
             </div>
             <form method="post" action="/cabinet/report" style="margin:0;">
                 <button class="btn btn-green" type="submit">🔄 Оновити звіт</button>
             </form>
         </div>
-        <div style="background:#0f172a;border:1px solid #334155;border-radius:10px;padding:14px;line-height:1.5;">
+        <div style="background:#fafafa;border:1px solid #e5e7eb;border-radius:10px;padding:14px;line-height:1.5;">
             {last_report_html}
         </div>
     </div>
