@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import os
 import re
+import time
 from datetime import datetime
 from typing import List
 from urllib.parse import quote_plus
@@ -53,22 +54,37 @@ KEY_RESULT = "bot_result"
 KEY_ACCOUNTS = "tg_accounts"
 KEY_AUTH_PENDING = "tg_auth_pending"
 
+# Короткий TTL-кеш (в секундах), щоб уникнути десятків однакових читань з БД за один клік/рендер
+_STORE_CACHE: dict[str, tuple[float, object]] = {}
+_CACHE_TTL_SEC = 4.0
 
-app = FastAPI(title="HatchTech · HR Відправка")
+
+def _invalidate_cache(key: str):
+    _STORE_CACHE.pop(key, None)
 
 
 def load_data(key: str, default):
-    return supabase_store.load_store(key, default)
+    now = time.monotonic()
+    cached = _STORE_CACHE.get(key)
+    if cached and (now - cached[0]) <= _CACHE_TTL_SEC:
+        return cached[1]
+    val = supabase_store.load_store(key, default)
+    _STORE_CACHE[key] = (now, val)
+    return val
 
 
 def save_data(key: str, data):
     supabase_store.save_store(key, data)
+    _STORE_CACHE[key] = (time.monotonic(), data)
+
+
+app = FastAPI(title="HatchTech · HR Відправка")
 
 
 def load_accounts() -> dict:
     raw = load_data(KEY_ACCOUNTS, None)
     if not isinstance(raw, dict) or not raw:
-        save_data(KEY_ACCOUNTS, DEFAULT_ACCOUNTS)
+        save_data(KEY_ACCOUNTS, dict(DEFAULT_ACCOUNTS))
         return dict(DEFAULT_ACCOUNTS)
     return raw
 
@@ -77,17 +93,19 @@ def save_accounts(acc_map: dict):
     save_data(KEY_ACCOUNTS, acc_map)
 
 
-def normalize_account(raw: str | None) -> str:
-    acc_map = load_accounts()
+def normalize_account(raw: str | None, acc_map: dict | None = None) -> str:
+    if acc_map is None:
+        acc_map = load_accounts()
     val = (raw or "").strip()
     if val in acc_map:
         return val
     return next(iter(acc_map.keys()), "acc_1")
 
 
-def account_label(raw: str | None) -> str:
-    acc_map = load_accounts()
-    key = normalize_account(raw)
+def account_label(raw: str | None, acc_map: dict | None = None) -> str:
+    if acc_map is None:
+        acc_map = load_accounts()
+    key = normalize_account(raw, acc_map)
     item = acc_map.get(key)
     if isinstance(item, dict) and item.get("title"):
         return str(item["title"])
@@ -117,10 +135,11 @@ def catalog_key(user_id: int) -> str:
 
 
 def load_catalog(user_id: int):
-    items = load_data(catalog_key(user_id), None)
+    k = catalog_key(user_id)
+    items = load_data(k, None)
     if items is None:
         legacy = load_data("catalog", [])
-        save_data(catalog_key(user_id), legacy)
+        save_data(k, legacy)
         return legacy
     return items
 
@@ -147,9 +166,10 @@ def safe_filename_part(post_id: str) -> str:
     return (cleaned or "post")[:40]
 
 
-def get_chat_name(chat_ref) -> str:
+def get_chat_name(chat_ref, labels: dict | None = None) -> str:
     key = str(chat_ref)
-    labels = load_data(KEY_LABELS, {})
+    if labels is None:
+        labels = load_data(KEY_LABELS, {})
     if isinstance(labels, dict) and key in labels:
         val = labels[key]
         if isinstance(val, dict) and val.get("title"):
@@ -160,7 +180,8 @@ def get_chat_name(chat_ref) -> str:
 
 
 def push_command(action: str, owner_user_id: int, extra: dict | None = None):
-    queue = load_data(KEY_QUEUE, [])
+    _invalidate_cache(KEY_QUEUE)
+    queue = supabase_store.load_store(KEY_QUEUE, [])
     if not isinstance(queue, list):
         queue = []
     entry = {
@@ -344,7 +365,6 @@ SELECT_AND_UPLOAD_JS = """<script>
     });
   }
 
-  // Модальне вікно для підтягування публічних чатів з акаунта Telegram
   var fetchBtn = document.getElementById('fetchPublicChatsBtn');
   var accSelect = document.getElementById('syncAccountSelect');
   var modal = document.getElementById('publicChatsModal');
@@ -462,13 +482,13 @@ async def serve_media(user_id: int, filename: str):
     return JSONResponse({"error": "not found"}, status_code=404)
 
 
-def page_html(content: str, uid: int | None = None, active: str = "main") -> str:
+def page_html(content: str, uid: int | None = None, active: str = "main", has_logo: bool = False) -> str:
     top = ""
     if uid is not None:
         m_cls = "nav-btn active" if active == "main" else "nav-btn"
         a_cls = "nav-btn active" if active == "accounts" else "nav-btn"
         c_cls = "nav-btn active" if active == "cabinet" else "nav-btn"
-        logo_html = '<img src="/brand-logo" alt="HatchTech" class="brand-logo">' if _resolve_logo_path() else ""
+        logo_html = '<img src="/brand-logo" alt="HatchTech" class="brand-logo">' if has_logo else ""
         top = f"""
         <div class="bar">
             <div class="row" style="gap:12px;">
@@ -869,9 +889,10 @@ async def _tg_fetch_public_chats(session_string: str, existing_keys: set[str]) -
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(err: str = ""):
     err_box = f'<div class="err-notice">{esc(err)}</div>' if err else ""
+    has_logo = bool(_resolve_logo_path())
     logo_html = (
         '<div style="text-align:center;margin-bottom:14px;"><img src="/brand-logo" alt="HatchTech" style="max-height:58px;width:auto;"></div>'
-        if _resolve_logo_path() else ""
+        if has_logo else ""
     )
     return page_html(f"""
     <div class="box" style="max-width:390px;margin:60px auto;">
@@ -883,7 +904,7 @@ async def login_page(err: str = ""):
             <button class="btn" type="submit" style="width:100%;">Увійти</button>
         </form>
     </div>
-    """)
+    """, has_logo=has_logo)
 
 
 @app.post("/login")
@@ -985,7 +1006,7 @@ async def accounts_page(request: Request, msg: str = "", err: str = ""):
         <h3 style="margin-top:0;">📋 Підключені акаунти</h3>
         {"".join(cards_html) if cards_html else "<p style='color:#52525b;'>Акаунтів поки немає.</p>"}
     </div>
-    """, uid=uid, active="accounts")
+    """, uid=uid, active="accounts", has_logo=bool(_resolve_logo_path()))
 
 
 @app.post("/accounts/send_code")
@@ -1101,9 +1122,11 @@ async def main_page(request: Request, msg: str = ""):
 
     posts = load_catalog(uid)
     chats = load_data(KEY_CHATS, [])
+    labels = load_data(KEY_LABELS, {})
     jobs = load_data(KEY_SCHEDULE, [])
     res = load_data(KEY_RESULT, {})
     acc_map = load_accounts()
+    has_logo = bool(_resolve_logo_path())
 
     notice_html = f'<div class="notice">✅ {esc(msg)}</div>' if msg else ""
 
@@ -1128,7 +1151,7 @@ async def main_page(request: Request, msg: str = ""):
     chat_cards = []
     for idx_c, c in enumerate(chats):
         ckey = str(c)
-        cname = get_chat_name(c)
+        cname = get_chat_name(c, labels)
         chat_cards.append(f"""
         <div class="pick-card">
             <input type="checkbox" class="big-check" name="chats" value="{esc(ckey)}" form="actionForm">
@@ -1164,9 +1187,9 @@ async def main_page(request: Request, msg: str = ""):
 
     job_items = []
     for idx, j in enumerate(jobs):
-        c_names = ", ".join(get_chat_name(x) for x in j.get("chats", []))
+        c_names = ", ".join(get_chat_name(x, labels) for x in j.get("chats", []))
         p_names = ", ".join(j.get("posts", []))
-        acc_txt = account_label(j.get("account"))
+        acc_txt = account_label(j.get("account"), acc_map)
         job_items.append(f"""
         <div class="sched-row">
             <div>
@@ -1325,7 +1348,7 @@ async def main_page(request: Request, msg: str = ""):
         {"".join(job_items) if job_items else "<p style='color:#52525b;'>Поки порожньо.</p>"}
     </div>
     {SELECT_AND_UPLOAD_JS}
-    """, uid=uid, active="main")
+    """, uid=uid, active="main", has_logo=has_logo)
 
 
 @app.get("/chat/public_dialogs")
@@ -1335,7 +1358,7 @@ async def chat_public_dialogs(request: Request, account: str = "acc_1"):
         return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
 
     acc_map = load_accounts()
-    acc_key = account if account in acc_map else normalize_account(account)
+    acc_key = account if account in acc_map else normalize_account(account, acc_map)
     acc_info = acc_map.get(acc_key) if isinstance(acc_map.get(acc_key), dict) else {}
     session_str = str((acc_info or {}).get("session_string") or "").strip()
     if not session_str:
@@ -1370,12 +1393,8 @@ async def chat_batch_add_public(request: Request):
     if not isinstance(raw_items, list):
         raw_items = []
 
-    chats = load_data(KEY_CHATS, [])
-    if not isinstance(chats, list):
-        chats = []
-    labels = load_data(KEY_LABELS, {})
-    if not isinstance(labels, dict):
-        labels = {}
+    chats = list(load_data(KEY_CHATS, []) or [])
+    labels = dict(load_data(KEY_LABELS, {}) or {})
 
     existing_lower = {str(c).strip().lower() for c in chats}
     added_count = 0
@@ -1420,6 +1439,8 @@ async def cabinet_page(request: Request, date: str = "", msg: str = ""):
     posts = load_catalog(uid)
     jobs = load_data(KEY_SCHEDULE, [])
     res = load_data(KEY_RESULT, {})
+    acc_map = load_accounts()
+    has_logo = bool(_resolve_logo_path())
 
     day_runs = [h for h in history if isinstance(h, dict) and h.get("date") == selected_date]
     day_ok = sum(int(h.get("ok", 0) or 0) for h in day_runs)
@@ -1445,7 +1466,7 @@ async def cabinet_page(request: Request, date: str = "", msg: str = ""):
     run_rows = []
     for h in reversed(day_runs):
         run_time = esc(h.get("time") or "—")
-        run_acc = esc(account_label(h.get("account")))
+        run_acc = esc(account_label(h.get("account"), acc_map))
         run_ok = int(h.get("ok", 0) or 0)
         run_fail = int(h.get("fail", 0) or 0)
         run_posts = int(h.get("posts", 0) or 0)
@@ -1540,7 +1561,7 @@ async def cabinet_page(request: Request, date: str = "", msg: str = ""):
             {last_report_html}
         </div>
     </div>
-    """, uid=uid, active="cabinet")
+    """, uid=uid, active="cabinet", has_logo=has_logo)
 
 
 @app.post("/cabinet/report")
@@ -1562,7 +1583,7 @@ async def post_add(
     uid = parse_cookie_user(request)
     if uid is None:
         return RedirectResponse("/login", status_code=303)
-    items = load_catalog(uid)
+    items = list(load_catalog(uid) or [])
     existing_ids = {x["id"] for x in items}
     post_id = make_unique_post_id(title, existing_ids)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -1586,7 +1607,7 @@ async def post_batch_add(
     uid = parse_cookie_user(request)
     if uid is None:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-    items = load_catalog(uid)
+    items = list(load_catalog(uid) or [])
     existing_ids = {x["id"] for x in items}
     created_ids = []
 
@@ -1616,7 +1637,7 @@ async def post_delete(request: Request, post_id: str = Form(...)):
     uid = parse_cookie_user(request)
     if uid is None:
         return RedirectResponse("/login", status_code=303)
-    items = [x for x in load_catalog(uid) if x["id"] != post_id]
+    items = [x for x in (load_catalog(uid) or []) if x["id"] != post_id]
     save_catalog(uid, items)
     return RedirectResponse("/?msg=Видалено", status_code=303)
 
@@ -1639,14 +1660,12 @@ async def chat_add(request: Request, new_chat: str = Form(...), new_label: str =
         parsed = normalize_chat_id(new_chat)
     except ValueError as e:
         return msg_redirect(str(e))
-    chats = load_data(KEY_CHATS, [])
+    chats = list(load_data(KEY_CHATS, []) or [])
     if str(parsed) not in {str(c) for c in chats}:
         chats.append(parsed)
         save_data(KEY_CHATS, chats)
     if new_label.strip():
-        labels = load_data(KEY_LABELS, {})
-        if not isinstance(labels, dict):
-            labels = {}
+        labels = dict(load_data(KEY_LABELS, {}) or {})
         labels[str(parsed)] = {"title": new_label.strip(), "manual": True}
         save_data(KEY_LABELS, labels)
     return msg_redirect(f"Чат додано: {parsed}")
@@ -1657,9 +1676,7 @@ async def chat_label(request: Request, chat_key: str = Form(...), label: str = F
     uid = parse_cookie_user(request)
     if uid is None:
         return RedirectResponse("/login", status_code=303)
-    labels = load_data(KEY_LABELS, {})
-    if not isinstance(labels, dict):
-        labels = {}
+    labels = dict(load_data(KEY_LABELS, {}) or {})
     labels[chat_key] = {"title": label.strip(), "manual": True}
     save_data(KEY_LABELS, labels)
     return RedirectResponse("/?msg=Назву+збережено", status_code=303)
@@ -1671,14 +1688,14 @@ async def chat_delete(request: Request, chat_key: str = Form(...)):
     if uid is None:
         return RedirectResponse("/login", status_code=303)
 
-    save_data(KEY_CHATS, [c for c in load_data(KEY_CHATS, []) if str(c) != chat_key])
+    save_data(KEY_CHATS, [c for c in (load_data(KEY_CHATS, []) or []) if str(c) != chat_key])
 
-    labels = load_data(KEY_LABELS, {})
-    if isinstance(labels, dict) and chat_key in labels:
+    labels = dict(load_data(KEY_LABELS, {}) or {})
+    if chat_key in labels:
         labels.pop(chat_key)
         save_data(KEY_LABELS, labels)
 
-    jobs, kept, dropped = load_data(KEY_SCHEDULE, []), [], 0
+    jobs, kept, dropped = list(load_data(KEY_SCHEDULE, []) or []), [], 0
     for j in jobs:
         j["chats"] = [x for x in j.get("chats", []) if str(x) != chat_key]
         if j["chats"]:
@@ -1705,27 +1722,17 @@ async def chat_edit_id(request: Request, old_key: str = Form(...), new_id: str =
     if new_key == old_key:
         return msg_redirect("ID не змінився")
 
-    chats = load_data(KEY_CHATS, [])
+    chats = list(load_data(KEY_CHATS, []) or [])
     if new_key in {str(c) for c in chats}:
         return msg_redirect("Чат із таким ID уже є")
     save_data(KEY_CHATS, [new if str(c) == old_key else c for c in chats])
 
-    labels = load_data(KEY_LABELS, {})
-    if isinstance(labels, dict) and old_key in labels:
+    labels = dict(load_data(KEY_LABELS, {}) or {})
+    if old_key in labels:
         labels[new_key] = labels.pop(old_key)
         save_data(KEY_LABELS, labels)
 
-    jobs = load_data(KEY_SCHEDULE, [])
-    for j in jobs:
-        out = []
-        for x in j.get("chats", []):
-            v = new_key if str(x) == old_key else str(x)
-            if v not in out:
-                out.append(v)
-        j["chats"] = out
-    save_data(KEY_SCHEDULE, jobs)
-
-    return msg_redirect(f"ID змінено на {new_key}")
+    return msg_redirect(f"ID чату оновлено: {new_key}")
 
 
 @app.post("/send_or_schedule")
@@ -1733,34 +1740,46 @@ async def send_or_schedule(
     request: Request,
     mode: str = Form("now"),
     account: str = Form("acc_1"),
-    sched_mode: str = Form("daily"),
-    time_str: str = Form("10:00"),
-    date_str: str = Form(""),
-    days: List[str] = Form([]),
     posts: List[str] = Form([]),
     chats: List[str] = Form([]),
+    sched_mode: str = Form("daily"),
+    days: List[str] = Form([]),
+    date_str: str = Form(""),
+    time_str: str = Form("10:00"),
 ):
     uid = parse_cookie_user(request)
     if uid is None:
         return RedirectResponse("/login", status_code=303)
-    if not posts or not chats:
-        return RedirectResponse("/?msg=Обери+хоча+б+одну+картинку+і+один+чат", status_code=303)
+
+    if not posts:
+        return msg_redirect("Обери хоча б одну картинку")
+    if not chats:
+        return msg_redirect("Обери хоча б один чат")
 
     acc_key = normalize_account(account)
 
     if mode == "now":
-        push_command("send_custom", owner_user_id=uid, extra={"chats": chats, "posts": posts, "account": acc_key})
-        return RedirectResponse("/?msg=Відправку+запущено+(" + quote_plus(account_label(acc_key)) + ")", status_code=303)
+        push_command(
+            "send_custom",
+            owner_user_id=uid,
+            extra={"posts": posts, "chats": chats, "account": acc_key},
+        )
+        return msg_redirect(f"Поставлено в чергу відправку ({len(posts)} постів, {len(chats)} чатів)")
 
-    try:
-        job = schedule_rules.build_job(uid, sched_mode, time_str, days, date_str, posts, chats)
-    except ValueError as e:
-        return msg_redirect(str(e))
-    job["account"] = acc_key
-    jobs = load_data(KEY_SCHEDULE, [])
+    job = {
+        "owner_user_id": uid,
+        "account": acc_key,
+        "posts": posts,
+        "chats": chats,
+        "mode": sched_mode,
+        "days": [int(d) for d in days if d.isdigit()],
+        "date": (date_str or "").strip(),
+        "time": (time_str or "10:00").strip(),
+    }
+    jobs = list(load_data(KEY_SCHEDULE, []) or [])
     jobs.append(job)
     save_data(KEY_SCHEDULE, jobs)
-    return msg_redirect(f"Додано в розклад ({account_label(acc_key)}): " + schedule_rules.describe(job))
+    return msg_redirect("Додано до розкладу")
 
 
 @app.post("/schedule/delete")
@@ -1768,8 +1787,8 @@ async def schedule_delete(request: Request, idx: int = Form(...)):
     uid = parse_cookie_user(request)
     if uid is None:
         return RedirectResponse("/login", status_code=303)
-    jobs = load_data(KEY_SCHEDULE, [])
+    jobs = list(load_data(KEY_SCHEDULE, []) or [])
     if 0 <= idx < len(jobs):
         jobs.pop(idx)
         save_data(KEY_SCHEDULE, jobs)
-    return RedirectResponse("/?msg=Розклад+видалено", status_code=303)
+    return RedirectResponse("/?msg=Видалено+з+розкладу", status_code=303)
