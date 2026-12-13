@@ -196,7 +196,12 @@ async def create_connected_client(account_key: str | None) -> tuple[TelegramClie
     if not session_str:
         raise RuntimeError(f"Не задана сесія для {acc_label} ({requested}). Авторизуйте акаунт у вкладці «Акаунти».")
     client = TelegramClient(StringSession(session_str), int(API_ID_RAW), API_HASH)
-    await client.start()
+    await client.connect()
+    if not await client.is_user_authorized():
+        await client.disconnect()
+        raise RuntimeError(
+            f"Сесія для {acc_label} ({acc_key}) не авторизована або прострочена. Переавторизуйте акаунт у вкладці «Акаунти»."
+        )
     await refresh_dialogs(client)
     return client, acc_key, acc_label
 
@@ -452,18 +457,31 @@ async def main():
         )
 
     for key, sess in sessions.items():
-        if sess:
-            c = TelegramClient(StringSession(sess), int(API_ID_RAW), API_HASH)
-            try:
-                await c.start()
-                me = await c.get_me()
+        if not sess:
+            continue
+        acc_label = get_account_label(key, labels)
+        c = TelegramClient(StringSession(sess), int(API_ID_RAW), API_HASH)
+        try:
+            await c.connect()
+            if not await c.is_user_authorized():
                 print(
-                    f"[poster_userbot] Перевірено {get_account_label(key, labels)} ({key}): "
-                    f"{getattr(me, 'first_name', '')} @{getattr(me, 'username', None)} (id {getattr(me, 'id', '?')})",
+                    f"[poster_userbot] Пропускаємо {acc_label} ({key}): сесія не авторизована.",
                     flush=True,
                 )
-            finally:
-                await c.disconnect()
+                continue
+            me = await c.get_me()
+            print(
+                f"[poster_userbot] Перевірено {acc_label} ({key}): "
+                f"{getattr(me, 'first_name', '')} @{getattr(me, 'username', None)} (id {getattr(me, 'id', '?')})",
+                flush=True,
+            )
+        except Exception as e:
+            print(
+                f"[poster_userbot] Помилка перевірки {acc_label} ({key}): {type(e).__name__}: {e}",
+                flush=True,
+            )
+        finally:
+            await c.disconnect()
 
     while True:
         try:
