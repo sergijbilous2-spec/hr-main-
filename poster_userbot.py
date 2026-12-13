@@ -16,30 +16,67 @@ load_dotenv()
 API_ID_RAW = os.getenv("TG_API_ID", "").strip()
 API_HASH = os.getenv("TG_API_HASH", "").strip()
 
-ACCOUNT_SESSIONS = {
+ENV_FALLBACK_SESSIONS = {
     "acc_1": (os.getenv("TG_SESSION_ACC_1") or os.getenv("TG_SESSION_STRING") or "").strip(),
     "acc_2": (os.getenv("TG_SESSION_ACC_2") or "").strip(),
 }
-ACCOUNT_LABELS = {
+ENV_FALLBACK_LABELS = {
     "acc_1": "Акаунт 1",
     "acc_2": "Акаунт 2",
 }
 
 
-def resolve_account_key(raw_account: str | None) -> str:
+def load_accounts_runtime() -> tuple[dict[str, str], dict[str, str]]:
+    """Повертає (sessions_by_key, labels_by_key) з tg_accounts у Supabase + резерв з env."""
+    sessions: dict[str, str] = {}
+    labels: dict[str, str] = {}
+
+    raw_store = supabase_store.load_store("tg_accounts", {})
+    if isinstance(raw_store, dict):
+        for key, val in raw_store.items():
+            k = str(key).strip()
+            if not k:
+                continue
+            if isinstance(val, dict):
+                sess = str(val.get("session_string") or "").strip()
+                title = str(val.get("title") or k).strip() or k
+                if sess:
+                    sessions[k] = sess
+                labels[k] = title
+            elif isinstance(val, str) and val.strip():
+                labels[k] = val.strip()
+
+    for k, sess in ENV_FALLBACK_SESSIONS.items():
+        if k not in labels:
+            labels[k] = ENV_FALLBACK_LABELS.get(k, k)
+        if sess and k not in sessions:
+            sessions[k] = sess
+
+    if "acc_1" not in labels:
+        labels["acc_1"] = "Акаунт 1"
+
+    return sessions, labels
+
+
+def resolve_account_key(raw_account: str | None, sessions: dict[str, str] | None = None) -> str:
+    if sessions is None:
+        sessions, _ = load_accounts_runtime()
     key = (raw_account or "").strip()
-    if key in ACCOUNT_SESSIONS and ACCOUNT_SESSIONS[key]:
+    if key and key in sessions and sessions[key]:
         return key
-    if ACCOUNT_SESSIONS["acc_1"]:
+    if "acc_1" in sessions and sessions["acc_1"]:
         return "acc_1"
-    if ACCOUNT_SESSIONS["acc_2"]:
-        return "acc_2"
-    return "acc_1"
+    for k, sess in sessions.items():
+        if sess:
+            return k
+    return key or "acc_1"
 
 
-def get_account_label(account_key: str | None) -> str:
-    k = resolve_account_key(account_key)
-    return ACCOUNT_LABELS.get(k, k)
+def get_account_label(account_key: str | None, labels: dict[str, str] | None = None) -> str:
+    if labels is None:
+        _, labels = load_accounts_runtime()
+    k = (account_key or "").strip() or "acc_1"
+    return labels.get(k, k)
 
 
 KEY_CHATS = "chats"
@@ -150,15 +187,18 @@ async def get_entity_safe(client: TelegramClient, peer):
         return await client.get_entity(peer)
 
 
-async def create_connected_client(account_key: str | None) -> tuple[TelegramClient, str]:
-    acc_key = resolve_account_key(account_key)
-    session_str = ACCOUNT_SESSIONS.get(acc_key, "").strip()
+async def create_connected_client(account_key: str | None) -> tuple[TelegramClient, str, str]:
+    sessions, labels = load_accounts_runtime()
+    requested = (account_key or "").strip() or "acc_1"
+    acc_key = resolve_account_key(requested, sessions)
+    session_str = sessions.get(acc_key, "").strip()
+    acc_label = get_account_label(acc_key, labels)
     if not session_str:
-        raise RuntimeError(f"Не задана сесія для {get_account_label(acc_key)} ({acc_key}).")
+        raise RuntimeError(f"Не задана сесія для {acc_label} ({requested}). Авторизуйте акаунт у вкладці «Акаунти».")
     client = TelegramClient(StringSession(session_str), int(API_ID_RAW), API_HASH)
     await client.start()
     await refresh_dialogs(client)
-    return client, acc_key
+    return client, acc_key, acc_label
 
 
 async def sync_chats_from_tg(client: TelegramClient, owner_user_id: int, acc_label: str):
@@ -270,6 +310,7 @@ async def collect_stats_report(client: TelegramClient, owner_user_id: int, acc_l
         write_result("Ще немає надісланих повідомлень для збору статистики переглядів та реакцій.")
         return
 
+    _, labels = load_accounts_runtime()
     recent = sent_records[-15:]
     lines = []
     total_views = 0
@@ -280,7 +321,7 @@ async def collect_stats_report(client: TelegramClient, owner_user_id: int, acc_l
         msg_id = rec.get("msg_id")
         pid = rec.get("post_id", "пост")
         cname = rec.get("chat_title") or get_chat_title(c_ref)
-        rec_acc = get_account_label(rec.get("account"))
+        rec_acc = get_account_label(rec.get("account"), labels)
         if not msg_id:
             continue
 
@@ -332,17 +373,18 @@ async def process_queue():
         return
 
     save_data(KEY_QUEUE, [])
+    _, labels = load_accounts_runtime()
+
     for cmd in queue:
         if not isinstance(cmd, dict):
             continue
         action = cmd.get("action")
         owner_id = int(cmd.get("owner_user_id") or 0)
-        acc_label = get_account_label(cmd.get("account"))
+        acc_label = get_account_label(cmd.get("account"), labels)
 
         client = None
         try:
-            client, active_key = await create_connected_client(cmd.get("account"))
-            active_label = get_account_label(active_key)
+            client, active_key, active_label = await create_connected_client(cmd.get("account"))
 
             if action == "send_custom":
                 await send_selected(
@@ -371,18 +413,18 @@ async def process_schedule(now=None):
     if not isinstance(jobs, list) or not jobs:
         return
 
+    _, labels = load_accounts_runtime()
     changed = False
     for job, key in schedule_rules.due_jobs([j for j in jobs if isinstance(j, dict)], now):
         schedule_rules.mark_done(job, key)
         changed = True
         owner_id = int(job.get("owner_user_id") or 0)
-        acc_label = get_account_label(job.get("account"))
+        acc_label = get_account_label(job.get("account"), labels)
         print(f"[schedule] Запуск ({acc_label}): {schedule_rules.describe(job)} ({key})", flush=True)
 
         client = None
         try:
-            client, active_key = await create_connected_client(job.get("account"))
-            active_label = get_account_label(active_key)
+            client, active_key, active_label = await create_connected_client(job.get("account"))
             await send_selected(
                 client,
                 owner_user_id=owner_id,
@@ -403,17 +445,20 @@ async def process_schedule(now=None):
 
 
 async def main():
-    if not API_ID_RAW or not API_HASH or not any(ACCOUNT_SESSIONS.values()):
-        raise RuntimeError("Не задані TG_API_ID, TG_API_HASH або жодна сесія (TG_SESSION_ACC_1 / TG_SESSION_ACC_2 / TG_SESSION_STRING).")
+    sessions, labels = load_accounts_runtime()
+    if not API_ID_RAW or not API_HASH or not any(sessions.values()):
+        raise RuntimeError(
+            "Не задані TG_API_ID, TG_API_HASH або жодна активна сесія акаунта (авторизуйте акаунт у вебпанелі або задайте TG_SESSION_*)."
+        )
 
-    for key, sess in ACCOUNT_SESSIONS.items():
+    for key, sess in sessions.items():
         if sess:
             c = TelegramClient(StringSession(sess), int(API_ID_RAW), API_HASH)
             try:
                 await c.start()
                 me = await c.get_me()
                 print(
-                    f"[poster_userbot] Перевірено {ACCOUNT_LABELS[key]} ({key}): "
+                    f"[poster_userbot] Перевірено {get_account_label(key, labels)} ({key}): "
                     f"{getattr(me, 'first_name', '')} @{getattr(me, 'username', None)} (id {getattr(me, 'id', '?')})",
                     flush=True,
                 )
